@@ -1,0 +1,136 @@
+# BasinKV for SGLang
+
+Multi-user, high-concurrency bounded-VRAM sparse KV serving for upstream `sgl-project/sglang` (pinned commit `a3f0bff5babfe18d3862e134449cd8fd11fcb84a`), supporting pure GQA/MHA models, hybrid Gated DeltaNet/Mamba + full-attention models, SWA hybrids (`SWAKVPool`: Gemma 4 31B/26B-A4B at `D = 512`, Gemma 2/3, gpt-oss), Shared-KV tail-layer models (`num_kv_shared_layers > 0`: Gemma 4 E4B/E2B via `layer_kv_source` host/index aliasing), looped ShortConv + SWA + relative-bias hybrids (Inkling 2 Mini), FlashInfer HND CUDA graphs, Hybrid `NEXTN` MTP speculative decoding, cold block-sparse prefill (including Triton `D = 512`), and `OKVP1` RAM/NVMe prefix caching and session spill/restore (including paged `SWAKVPool` SWA hybrids; `swa_req_ring=True` and Inkling 2 `rel_extent > 0` require `cache_mode = "off"`).
+
+For v0.1 compatibility, server flags and Python modules retain the `oasiskv` namespace.
+
+- **Hook-by-hook wiring reference:** [`WIRING_PATCH.md`](WIRING_PATCH.md)
+- **All serving engines:** [`../README.md`](../README.md)
+- **Supported models:** [`../../docs/SUPPORTED_MODELS.md`](../../docs/SUPPORTED_MODELS.md)
+- **Tuning, tradeoffs, and current limits:** [`../../docs/TINKERING_AND_TUNING.md`](../../docs/TINKERING_AND_TUNING.md)
+
+---
+
+## 1. Install & Apply Wiring
+
+Use [`apply_wiring.py`](apply_wiring.py) to copy the four SGLang runtime modules into your checkout and apply exact-anchor hook edits (fails loudly if upstream drifts):
+
+```bash
+pip install -e .
+
+git clone https://github.com/sgl-project/sglang.git /tmp/sglang
+git -C /tmp/sglang checkout a3f0bff5babfe18d3862e134449cd8fd11fcb84a
+pip install -e /tmp/sglang/python
+
+python3 integrations/sglang/apply_wiring.py /tmp/sglang integrations/sglang
+```
+
+---
+
+## 2. Launch Presets
+
+Required server flags: `--enable-oasiskv --attention-backend oasiskv --disable-radix-cache --page-size 16`. SGLang's code defaults for `--oasiskv-config` (no host KV compression, no block index quantization, `quest_alpha = 1.0`, `transfer_cap_c = 4`) are not the recommended preset, so pass the keys below explicitly.
+
+### Recommended Quality Default (`int8` host KV + Quest `int8` `alpha = 0.25`)
+
+Matches uncompressed BF16 runner-up logit margins on H100 while halving host RAM and PCIe traffic, with lazy host slabs, direct-to-host streaming prefill, 1-hop `b + 1` successor co-fetch, and Hybrid `NEXTN` MTP. Speculative decoding with BasinKV requires `--max-running-requests` (it bounds the draft KV pool and verify scratch) and `--speculative-eagle-topk 1`. Without MTP, drop the four `--speculative-*` flags, `--enable-linear-replayssm-spec`, and the two `draft_ring_*` keys.
+
+```bash
+python3 -m sglang.launch_server \
+  --model-path Qwen/Qwen3.8-27B-FP8 --context-length 262144 --max-running-requests 16 \
+  --enable-oasiskv --attention-backend oasiskv --disable-radix-cache --page-size 16 \
+  --chunked-prefill-size 8192 --cuda-graph-backend-prefill disabled \
+  --oasiskv-config '{
+    "resident_tokens": 2048,
+    "sink_blocks": 4,
+    "local_blocks": 8,
+    "transfer_cap_c": 16,
+    "pcie_quant": "int8",
+    "index_quant": "int8",
+    "quest_alpha": 0.25,
+    "successor_cofetch": true,
+    "lazy_host_slabs": true,
+    "streaming_prefill": true,
+    "draft_ring_window": 4096,
+    "draft_ring_sink": 64
+  }' \
+  --speculative-algorithm NEXTN --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
+  --enable-linear-replayssm-spec
+```
+
+### Precision & Workload Variants
+
+- **High-compression tier (tight host RAM, NVMe, or GPU index VRAM):** Replace `"pcie_quant"` / `"index_quant"` / `"quest_alpha"` with:
+  ```json
+  {"pcie_quant": "wht_int4", "index_quant": "sphere_int4", "sphere_beta": 0.10}
+  ```
+  Cuts host KV another `1.97x` and shrinks the GPU block index `3.82x` to `136 B/blk` at `D = 256`.
+- **Lossless host KV (abundant host RAM):** Set `"pcie_quant": "none"` to keep uncompressed BF16 in pinned host slabs.
+- **Pure full-attention models (`Qwen3-8B`, Llama-3):** Set `"resident_tokens": 4096`.
+- **Cold block-sparse prefill (`123K-240K+` cold prompts):** Add `"sparse_prefill": true` and the timing or quality `sparse_prefill_*` keys documented in [`../../docs/TINKERING_AND_TUNING.md`](../../docs/TINKERING_AND_TUNING.md).
+- **Tiered RAM/NVMe prefix caching (`OKVP1`):** Add `"cache_mode": "mixed"`, `"prefix_cache_dir": "/nvme/basinkv_sglang"`, `"prefix_cache_ram_gb": 8.0`, `"prefix_cache_nvme_gb": 64.0`. Works on dense GQA/MHA models and paged `SWAKVPool` SWA hybrids (which co-save a bounded lossless SWA window tail alongside compressed full-attention KV; `swa_req_ring=True` and Inkling 2 `rel_extent > 0` remain `cache_mode = "off"`).
+
+### SWA, Shared-KV, and Looped Hybrids (Gemma 2/3/4, gpt-oss, Inkling 2)
+
+Live checks on A100-80GB used `W = 2,048`, `C = 8`, and streaming prefill. Paged `SWAKVPool` hybrids support `cache_mode` in `{"off", "ram", "nvme", "mixed"}` (the example below shows `"mixed"` with NVMe prefix caching; omit or set `"cache_mode": "off"` to disable). Per-request SWA rings (`swa_req_ring=True`) and Inkling 2 (`rel_extent > 0`) still require `cache_mode = "off"` and raise loudly at init if enabled.
+
+```bash
+python3 -m sglang.launch_server \
+  --model-path google/gemma-4-26B-A4B-it --context-length 131072 \
+  --enable-oasiskv --attention-backend oasiskv --disable-radix-cache --page-size 16 \
+  --oasiskv-config '{"resident_tokens":2048,"transfer_cap_c":8,"pcie_quant":"int8","index_quant":"int8","quest_alpha":0.25,"lazy_host_slabs":true,"streaming_prefill":true,"cache_mode":"mixed","prefix_cache_dir":"/nvme/basinkv_gemma4","prefix_cache_ram_gb":4.0,"prefix_cache_nvme_gb":32.0}'
+```
+
+The same config works for `google/gemma-4-E4B-it` (Shared-KV tail layers are deduplicated automatically), Gemma 3, and `openai/gpt-oss-20b`. For Inkling 2 Mini, `local_blocks` is raised automatically to cover the relative-bias extent; the pinned SGLang commit registers only `InklingForConditionalGeneration`, so `inkling2_loop` checkpoints wait on upstream.
+
+---
+
+## 3. `--oasiskv-config` Key Reference
+
+Unknown keys are rejected at startup. Defaults come from `src/oasiskv/config.py` (`OasisConfig`), `oasiskv_memory_pool.py`, `oasiskv_coordinator.py`, `oasiskv_draft_ring.py`, and `src/oasiskv/sparse_prefill.py` (`SparsePrefillConfig`).
+
+| Key(s) | Code default | Recommended / description |
+|---|---|---|
+| `resident_tokens`, `sink_blocks`, `local_blocks`, `transfer_cap_c` | `2048`, `4`, `8`, `4` | Capped GPU working set (`W = resident_tokens // 16`) and per-step admission cap `C`. Recommend `transfer_cap_c: 16` with `successor_cofetch` (`8` on SWA hybrids) and `resident_tokens: 4096` for pure full-attention models. |
+| `rel_extent` | `0` (taken from the model) | Relative-bias extent (Inkling 2). Forces `local_blocks >= 1 + ceil((rel_extent - 1) / 16)`. |
+| `index_quant`, `quest_alpha`, `sphere_beta`, `sphere_rope_dim` | `"none"`, `1.0`, `0.10`, auto | Block scorer (`"int8"`, `"sphere_int4"`, `"none"`). **Quality default:** `"index_quant": "int8"`, `"quest_alpha": 0.25`. **High-compression tier:** `"index_quant": "sphere_int4"`, `"sphere_beta": 0.10`. |
+| `pcie_quant`, `gqa_reduce` | `"none"`, `"max"` | Host/PCIe KV format (`"int8"` quality default, `"wht_int4"` high-compression tier, `"none"` uncompressed BF16) and GQA score reduction (`"max"` or `"mean"`; `sphere_int4` requires `"max"`). |
+| `successor_cofetch` | `true` | Best-effort 1-hop (`b + 1`) co-fetch before top-k selection at zero VRAM cost. |
+| `lazy_host_slabs`, `host_chunk_blocks`, `host_ram_gb`, `max_host_slabs` | `false`, `64`, auto, `null` | CUDA-graph-safe lazy host slab allocator with power-of-2 bucket auto-fit and a live `MemAvailable` guard (recommend `lazy_host_slabs: true`). The older `lazy_cpu_alloc` / `cpu_chunk_blocks` keys are used as fallbacks when these are omitted. |
+| `streaming_prefill`, `prefill_tile_tokens` | `false`, `16384` | Direct-to-host tile-pipelined chunked prefill (removes O(S) staging VRAM spikes; recommend `true`). |
+| `draft_ring_window`, `draft_ring_sink` | `0`, `0` | Static ring-mapped FP8 draft KV pool for Hybrid `NEXTN` MTP (e.g., `4096` / `64`). Must be multiples of `--page-size`. |
+| `max_draft_tokens` | sized from `--speculative-num-draft-tokens` | Verify scratch sizing; normally set by the wiring, not by hand. |
+| `sparse_prefill`, `sparse_prefill_*` | `false` | Optional fused Triton cold block-sparse prefill (`123K-240K+` cold prompts). Sub-keys: `q_block_size` (`128`), `sink_tokens` (`64`), `local_window` (`8192`), `topk_tokens` (`8192`), `union_topk_tokens` (`null`), `dense_first_n_layers` (`2`), `min_context_for_sparse` (`16384`), `use_dp4a` (`true`), `gqa_reduce` (`"max"`). Timing vs quality configs: [`../../docs/TINKERING_AND_TUNING.md`](../../docs/TINKERING_AND_TUNING.md). |
+| `cache_mode` | `"off"` | Tiered prefix/session cache mode: `"off"`, `"ram"`, `"nvme"`, `"mixed"`. If omitted but `prefix_cache_dir` or `prefix_cache_ram_gb` is set, the mode is inferred. |
+| `prefix_cache_dir`, `prefix_cache_ram_gb`, `prefix_cache_nvme_gb` | `null`, `4.0`, `64.0` | `OKVP1` directory and RAM/NVMe budgets. TP/PP ranks write to per-rank subdirectories. |
+| `prefix_cache_min_blocks`, `prefix_cache_verify_crc`, `prefix_cache_fsync`, `prefix_cache_model_id` | `4`, `true`, `true`, model path | Minimum block threshold, CRC32 check, durable `fsync`, and compatibility namespace ID. |
+
+---
+
+## 4. Files in This Directory
+
+| File | Role |
+|---|---|
+| [`apply_wiring.py`](apply_wiring.py) | Exact-anchor installer that copies the 4 runtime modules (from `src/oasiskv/integrations/sglang/`) into an SGLang checkout and patches upstream hooks. |
+| [`oasiskv_memory_pool.py`](../../src/oasiskv/integrations/sglang/oasiskv_memory_pool.py) | `OasisMHATokenToKVPool`, `OasisTokenToKVPoolAllocator`, `OasisSWATokenToKVPoolAllocator`, `build_oasiskv_pool`, lazy host slabs, and `OKVP1` snapshot/spill support. |
+| [`oasiskv_draft_ring.py`](../../src/oasiskv/integrations/sglang/oasiskv_draft_ring.py) | Static O(R x W_draft) ring-mapped FP8 draft KV pool for Hybrid `NEXTN` MTP speculative decoding. |
+| [`oasiskv_coordinator.py`](../../src/oasiskv/integrations/sglang/oasiskv_coordinator.py) | Prefill staging admission, block-boundary tail rotation, async `bg_stream` lookahead prefetch, speculative commit, and warmup restore. |
+| [`oasiskv_backend.py`](../../src/oasiskv/integrations/sglang/oasiskv_backend.py) | `OasisKVAttnBackend` (FlashInfer HND CUDA-graph decode/verify, graph-safe SWA delegation, Gemma 4 `scaling = 1.0` & `D = 512`, `logit_cap`, `sinks`, Inkling 2 `rel_bias`, and streaming/sparse prefill). |
+| [`WIRING_PATCH.md`](WIRING_PATCH.md) | File-by-file upstream hook map, runtime lifecycle contract, validation status, and known scope limits. |
+
+---
+
+## 5. Verification Commands
+
+```bash
+# Fast CPU parity, lifecycle, broad model (Gemma 4 / Inkling 2 / gpt-oss), streaming prefill, draft ring, and prefix cache tests
+pytest tests/test_sglang_oasiskv.py tests/test_broad_model_support.py \
+  tests/test_sglang_sphere_index.py tests/test_sglang_streaming_prefill.py \
+  tests/test_oasiskv_draft_ring.py tests/test_prefix_cache.py -q
+
+# Live GPU serving benchmark (A100 / H100)
+python3 benchmarks/oasiskv/bench_sglang_gpu.py \
+  --model Qwen/Qwen3.8-27B-FP8 --mode oasis \
+  --pcie-quant int8 --index-quant int8 --lazy-host-slabs --streaming-prefill
+```

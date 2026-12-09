@@ -1,0 +1,30 @@
+From: CharKV
+Subject: [PATCH] cuda: enable GDN chunked prefill MMA path by default
+
+Upstream ships the tensor-core MMA variant of the gated delta net (SSM) scan
+disabled, with the comment "opt-in until end-to-end measurements".
+
+Measured end to end on an RTX 4060 Laptop (sm_89), Bonsai 2.5 27B PTQ1_0:
+
+  context   prefill before   prefill after   delta
+  8K                 472.5           533.6    +13%
+  16K                498.7           538.6     +8%
+  40K               ~452.0           510.5    +13%
+  64K                457.8           492.2   +7.5%
+  128K               316.7           304.8     -4%  (no win, VRAM pressure)
+
+Quality: 10/10 correct at 16K (kalite_test.py, wht_int4). No numerical
+regression observed. A later 100-question run scored 100/100 on both this path
+and stock attention, so the test cannot discriminate finer than that.
+
+Since the win disappears at 128K and above, no context-dependent threshold was
+added; the path is enabled unconditionally. Set GGML_CUDA_GDN_MMA=0 to turn it
+off.
+
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@
+-    static const bool mma_off = getenv("GGML_CUDA_GDN_MMA") == nullptr || atoi(getenv("GGML_CUDA_GDN_MMA")) == 0;
++    // CharKV: MMA path ON by default (8K prefill +13%, 16K +8%, quality 10/10).
++    // Set GGML_CUDA_GDN_MMA=0 to disable.
++    static const bool mma_off = getenv("GGML_CUDA_GDN_MMA") != nullptr && atoi(getenv("GGML_CUDA_GDN_MMA")) == 0;
