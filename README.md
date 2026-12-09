@@ -224,20 +224,6 @@ Every number below comes from [`docs/summaries/benchmark-track-a-oasiskv.md`](do
 | `OKVP1` prefix cache (`Qwen3-8B`, `v0.19.1`) | A100-80GB PCIe | 961.4 ms repeated request | **456.5 ms** RAM / **702.4 ms** NVMe (`728.4 ms` post-restart) | `1.94x` smaller on disk vs INT8 |
 | `SupportsHMA` (`Gemma 4 26B-A4B`, `Gemma 3 4B`, `v0.34.0`) | A100-SXM4-80GB | `3.26 s` (`26B-A4B`) / `2.52 s` (`3-4B`) cold | **`0.85 s` warm (`3.84x`)** / **`0.69 s` restart (`wht_int4`, `736 MB`)**; **`0.61 s` (`4.14x`)** on `3-4B` | 4/4 passkeys **PASS** per tier; `1.97x` smaller on disk (`wht_int4` vs `int8`) |
 
-### Figures
-
-![Flat decode throughput across context depth in llama.cpp on A100-80GB PCIe](docs/figures/fig2_llamacpp_scaling.svg)
-
-![Qwen3.6-35B-A3B Q4_K_M at 256K on a 24 GB NVIDIA L4](docs/zellige/figures/fig6_l4_24gb_256k.png)
-
-![SGLang multi-user throughput on Qwen3.8-27B BF16 (1x A100-80GB)](docs/figures/fig1_sglang_throughput.svg)
-
-![H100 FP8 aggregate decode throughput and B = 16 batch wall times](docs/zellige/figures/fig1_h100_fp8_roofline.png)
-
-![Quality preservation vs host and disk KV footprint compression](docs/figures/fig3_quality_memory_pareto.svg)
-
-![Tiered RAM and NVMe prefix cache speedup](docs/figures/fig4_prefix_cache_speedup.svg)
-
 ---
 
 ## How it works
