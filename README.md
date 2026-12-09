@@ -263,6 +263,15 @@ make -C integrations/llamacpp host-check    # llama.cpp C++17 header check, no n
 
 GPU kernel suites and live serving smoke tests: [`docs/TINKERING_AND_TUNING.md`](docs/TINKERING_AND_TUNING.md#4-testing--verification-commands).
 
+## Contributors
+
+| Who | Contributed |
+|---|---|
+| [Tahir Dipi](https://github.com/TBnasa) | Project author: hardware setup, measurement runs, build and release decisions |
+| Marmelat (Hermes Agent) | Research and experiments: prefill profiling, `GDN_MMA` A/B, KV-compression quality suite, preset tuning, negative results, documentation |
+
+CharKV's measurement discipline (server stopped, 3-run medians, chat metrics, power-state notes) comes from Tahir; the experiments, kernels and write-ups were run in pair with Marmelat.
+
 ## License
 
 Apache-2.0. See [`LICENSE`](LICENSE).
