@@ -71,9 +71,15 @@ works". It is:
 | 101K tokens | `--ub 128` | n/a | **OOM in prefill scratch** |
 | 106K tokens | `--ub 64` | 210 t/s | passes, correct answer |
 
-Fixing the over-allocation (`2 * cap` to `1.25 * cap`, single allocation for K and V)
-should make `--ub 128` work at 101K and is the highest-value change available. It is not
-done yet; it is listed under [Where the next wins are](#where-the-next-wins-are).
+The over-allocation was the obvious suspect, so it was tried. Two variants: `1.25x`
+growth (saves 48 MiB) and flat 8192-token headroom (saves about 120 MiB). **Neither
+fixed it**; the 101K prefill still dies in the same `cudaMalloc`. The card is genuinely
+full at 7443 MiB before the scratch is even requested, and 450 MiB for two int8-sized KV
+buffers does not fit. `--ub` matters because of its own buffers, not the scratch.
+
+That also means `--ub 64` is not a workaround, it is the only setting that fits at 100K+
+on this card. Freeing the ~120 MiB the `2 * cap` rule wastes is still worth doing, it just
+is not enough on its own.
 
 Working command (224K, MTP + ngram):
 
@@ -131,6 +137,21 @@ and the tail of the document:
 
 3/3, no lost-in-the-middle effect at this length, no OOM. Each request takes about 8.5
 minutes, almost all of it prefill.
+
+Running the same document at 131K context instead of 224K is faster and leaves real
+headroom, because the sphere index shrinks with `-c` (357 MiB down to 204 MiB). That frees
+enough VRAM for `--ub 128` to survive, and prefill goes from 210 to 287 t/s:
+
+| Context preset | `--ub` | Prefill | Peak VRAM | Answers |
+|---|---:|---:|---:|---|
+| 224K | 64 | 210 t/s | 7431 MiB | 3/3 correct |
+| 131K | 128 | 287 t/s | 7013 MiB | 2/3 correct |
+
+The middle-vault question is the one that failed at 131K and passed at 224K. One run, so
+treat it as a lead rather than a finding, but the shape makes sense: a smaller sphere index
+means fewer candidate blocks to retrieve from, and middle-of-document lookups are the most
+index-sensitive. For documents under ~110K tokens the 131K preset is 37% faster with 400
+MiB more headroom; verify retrieval quality before trusting it.
 
 Presets after the CharKV changes (`--ub 128 --oasiskv-cap 4`, verified with back-to-back
 requests):
@@ -195,7 +216,9 @@ gain is capacity, not throughput.
 3. **The 224K label needs a caveat.** 224K opens, but real prefill above ~100K tokens
    requires `--ub 64` and costs 43% of prefill throughput (375 down to 210 t/s). Short
    prompts never reveal this. Verified up to 106,581 tokens with 3/3 correct answers;
-   beyond that, untested.
+   beyond that, untested. A 131K context runs the same document 37% faster with `--ub 128`
+   but missed one of three retrieval questions, so speed and retrieval quality trade off
+   somewhere in the index size.
 4. **Saturated quality test.** 100/100 on both sides means the test cannot tell good from
    perfect. A harder task set (longer distractors, near-miss codes, multi-hop) is needed.
 5. **GDN_MMA loses at 128K.** No adaptive threshold was added. `GGML_CUDA_GDN_MMA=0`
@@ -242,10 +265,12 @@ implemented yet.
    Tokens then run as ~1300 eager launches. Adding the gather op to the whitelist, or
    folding it into `DECODE_APPEND`, should recover the 5-10% that OASIS costs while keeping
    the VRAM win.
-3. **Stop over-allocating the prefill scratch.** `2 * cap` gives 397 MiB at 101K where
-   199 MiB is needed. A `1.25 * cap` factor and a single K+V allocation would free roughly
-   200 MiB, which is enough for `--ub 128` to survive at 101K and removes the 43%
-   prefill penalty that long documents currently pay.
+3. **Free memory elsewhere, because the prefill scratch fix is not enough.** `2 * cap`
+   over-allocates by ~120 MiB at 101K, but trimming it (tried, both `1.25x` and a flat
+   headroom) does not save the run. The sphere index is the real block: 357 MiB at 229K
+   context, scaling with `-c`. Running the same document at 131K context drops the index
+   to 204 MiB and should let `--ub 128` fit, which recovers most of the 43% prefill
+   penalty. Untested.
 4. **Drop the per-IMMA scale multiply.** `mmq-vec-dot.cuh:355-359` adds 4 FFMA per IMMA,
    which is why the SASS shows 1280 FFMA against 256 IMMA (ratio 11.5). Scaling activations
    per row instead of per 32-block moves the kernel toward tensor-core bound; expected 8-12%
@@ -267,6 +292,8 @@ Tried, measured, no gain. Recorded so nobody repeats them:
 | A constant prefill term | Does not exist; T(N) = 0.08 s + 2.000 ms per token |
 | FP8 attention | Net loss on this card (llama.cpp PR #31802) |
 | `--oasiskv-head-split 2 --local-window 2048` | VRAM 7409 to 7657 MiB, backwards |
+| Trimming the prefill scratch over-allocation (`1.25x`, then flat headroom) | Saves 48 / 120 MiB, 101K prefill still OOM |
+| Whitelisting `DECODE_APPEND_GATHER` for CUDA graph capture | Graph on vs off: 40.5 vs 40.5 t/s, no effect |
 
 ## Reproducing
 
