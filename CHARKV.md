@@ -46,16 +46,34 @@ E srv update_slots: decode() failed: OasisKV pool_ensure_prefill_scratch failed:
 cudaMalloc(prefill_scratch): out of memory
 ```
 
-The OasisKV prefill scratch buffer scales with `--ub`. Halving it to `--ub 64` gets a
-106,579-token document through at 212 t/s prefill, 34.7 t/s decode, 7419 MiB peak, and
-the correct answer comes out of the document. So the honest statement is not "224K
+The prefill scratch buffer is **not** the part that `--ub` controls, which is the
+non-obvious bit. It is sized from `total_kv_len` alone (`ensure_prefill_scratch`,
+`oasiskv_ggml_cuda.cu:9065`, size math at `:9116`):
+
+```
+cap    = round_up_256(total_kv_len)         total_kv_len = PAD(start_pos + n_tokens, 256)
+target = max(cap, 4096, 2 * oasiskv_cap)    <- the 2x is the problem
+bytes  = H_kv * target * D * 2              two buffers, K and V
+```
+
+At 101K tokens that asks for 397 MiB while the real need is 199 MiB. `--ub` only
+changes the mask tensor (`total_kv_len * n_tokens * 2`, 32 MiB at ub 128) and the
+activation buffers, so about 60 to 90 MiB in total. With under 200 MiB of headroom left,
+that margin is exactly what decides the run.
+
+So `--ub 64` gets a 106,579-token document through at 210 t/s prefill, 34.7 t/s decode,
+7419 MiB peak, with the correct answer extracted. The honest statement is not "224K
 works". It is:
 
 | Prompt length | Setting | Prefill | Result |
 |---|---:|---:|---|
 | 53K tokens | `--ub 128` | 375 t/s | passes |
 | 101K tokens | `--ub 128` | n/a | **OOM in prefill scratch** |
-| 106K tokens | `--ub 64` | 212 t/s | passes, correct answer |
+| 106K tokens | `--ub 64` | 210 t/s | passes, correct answer |
+
+Fixing the over-allocation (`2 * cap` to `1.25 * cap`, single allocation for K and V)
+should make `--ub 128` work at 101K and is the highest-value change available. It is not
+done yet; it is listed under [Where the next wins are](#where-the-next-wins-are).
 
 Working command (224K, MTP + ngram):
 
@@ -126,8 +144,12 @@ requests):
 | 224K | 7.4 GB | 60 | 42 | 9 requests clean |
 
 Decode alone sits at 34 to 49 t/s depending on context. Model weights are 6.23 GB and
-the card moves ~272 GB/s, so the bandwidth ceiling is roughly 43 t/s. Decode is already
-at that ceiling; there is no kernel-shaped win left to take.
+the card moves ~272 GB/s, so the bandwidth ceiling is roughly 43.7 t/s. At 40 t/s the
+card is at 249 GB/s, 92% of peak, and at 43 t/s it is at 98%. Decode is pinned to the
+memory wall; no kernel change moves it. The only multiplier is column reuse inside the
+ternary matvec: `PTQ1_0_PT_MAX_COLS 8`, so one weight read can serve up to 8 columns.
+Speculative decoding is how those extra columns get filled, which is why it is worth
+2-3x and why nothing else is.
 
 ## Quality
 
@@ -178,6 +200,56 @@ gain is capacity, not throughput.
    perfect. A harder task set (longer distractors, near-miss codes, multi-hop) is needed.
 5. **GDN_MMA loses at 128K.** No adaptive threshold was added. `GGML_CUDA_GDN_MMA=0`
    turns it off manually.
+
+## How the pipeline actually works
+
+Prefill, per attention layer (`llama-graph.cpp:3354-3449`):
+
+1. `mul_mat_q_case<PTQ1_0>` for q/k/v (`mmq.cu:520`), tile I=128, K=256, occupancy 1,
+   J from `pick_tiling` (J=64 at ub 64)
+2. `prefill_materialize` decompresses the **entire prefix** from int8/wht to F16 scratch
+   (`oasiskv_ggml_cuda.cu:10796`)
+3. causal mask built as an F16 `total_kv_len x n_tokens` tensor
+4. `fattn` mma_f16, ncols2=2 because GQA is 6 (`fattn.cu:274-280`)
+5. `PREFILL_COMMIT` re-quantizes the new chunk to int4 into the slab (`oasiskv.cu:730`)
+6. `wo` mmq, then FFN
+
+SSM layers replace steps 2 to 5 with conv1d and the gated delta net scan.
+
+Rough share of prefill time at 8K: ternary matmul 75-80% (int8 tensor cores at ~75% of
+peak), FlashAttention 10-15%, GDN 10-13%, materialization and masking under 5%. At 128K
+the matmul share falls to about 45% while materialization plus KV reads climb to 40-50%.
+That is the whole reason the GDN_MMA win vanishes at long context: GDN stops being a
+meaningful slice of the time, so speeding it up cannot show.
+
+The GDN MMA kernel itself uses a fixed chunk of C=16 tokens and a grid of `H * n_seqs`
+times {1,2,4} (`gated-delta-net-mma.cu:412-416`, launch at `:447-452`). It does not scale
+with prompt length, which is fine: its absolute cost is linear either way.
+
+## Where the next wins are
+
+Each of these comes from reading the code path above, not from guessing. None are
+implemented yet.
+
+1. **Front-load column reuse instead of chasing bandwidth.** Verified: `mmvq.cu:331-341`
+   only takes the PT path when `ne11 <= 4`; five or more columns fall back to MMQ. Raising
+   the verify width to 3 draft tokens (n=4, still PT) should add 20-30% on copy-heavy
+   prompts. `LLAMA_MTP_CHAIN=1` (`llama-context.cpp:1579`) also removes a host sync per
+   turn and is currently off in the launcher.
+2. **Turn CUDA graphs back on with OASIS.** `ggml_cuda_oasiskv_graph_compatible`
+   (`oasiskv.cu:470-484`) whitelists only `DECODE_APPEND` and `DECODE_LOOKAHEAD`, so a
+   bucket containing `DECODE_APPEND_GATHER` disables graph capture (`ggml-cuda.cu:2933`).
+   Tokens then run as ~1300 eager launches. Adding the gather op to the whitelist, or
+   folding it into `DECODE_APPEND`, should recover the 5-10% that OASIS costs while keeping
+   the VRAM win.
+3. **Stop over-allocating the prefill scratch.** `2 * cap` gives 397 MiB at 101K where
+   199 MiB is needed. A `1.25 * cap` factor and a single K+V allocation would free roughly
+   200 MiB, which is enough for `--ub 128` to survive at 101K and removes the 43%
+   prefill penalty that long documents currently pay.
+4. **Drop the per-IMMA scale multiply.** `mmq-vec-dot.cuh:355-359` adds 4 FFMA per IMMA,
+   which is why the SASS shows 1280 FFMA against 256 IMMA (ratio 11.5). Scaling activations
+   per row instead of per 32-block moves the kernel toward tensor-core bound; expected 8-12%
+   in the 8K to 64K range.
 
 ## Negative results
 
