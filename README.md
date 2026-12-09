@@ -270,6 +270,9 @@ GPU kernel suites and live serving smoke tests: [`docs/TINKERING_AND_TUNING.md`]
 | [Tahir Dipi](https://github.com/TBnasa) | Project author: hardware setup, measurement runs, build and release decisions |
 | [Marmelat-agent](https://github.com/Marmelat-agent) (Hermes Agent) | Research and experiments: prefill profiling, `GDN_MMA` A/B, KV-compression quality suite, preset tuning, negative results, documentation |
 
+Every commit made through the Hermes agent is dual-signed: the agent account is the author,
+and the project owner is recorded as co-author.
+
 CharKV's measurement discipline (server stopped, 3-run medians, chat metrics, power-state notes) comes from Tahir; the experiments, kernels and write-ups were run in pair with Marmelat-agent.
 
 ## License
