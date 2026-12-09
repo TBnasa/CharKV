@@ -249,6 +249,14 @@ The GDN MMA kernel itself uses a fixed chunk of C=16 tokens and a grid of `H * n
 times {1,2,4} (`gated-delta-net-mma.cu:412-416`, launch at `:447-452`). It does not scale
 with prompt length, which is fine: its absolute cost is linear either way.
 
+## A note on measurement noise
+
+Copy-heavy prompts look fast and are not reproducible. The same 40K configuration
+measured 99.1 t/s on one run and 144.2 t/s on another, because the n-gram draft table's
+hit rate depends on what ran before it, including warmup. Chat throughput on a fixed
+prompt moved by 4% across the same runs. Use chat throughput, three repeats, median, and
+treat any copy number without a fresh server as suspect.
+
 ## Where the next wins are
 
 Each of these comes from reading the code path above, not from guessing. None are
@@ -294,6 +302,10 @@ Tried, measured, no gain. Recorded so nobody repeats them:
 | `--oasiskv-head-split 2 --local-window 2048` | VRAM 7409 to 7657 MiB, backwards |
 | Trimming the prefill scratch over-allocation (`1.25x`, then flat headroom) | Saves 48 / 120 MiB, 101K prefill still OOM |
 | Whitelisting `DECODE_APPEND_GATHER` for CUDA graph capture | Graph on vs off: 40.5 vs 40.5 t/s, no effect |
+| Draft depth 3 instead of 2 (verify n=4, still the PT path) | Copy +1.6%, chat -9%; net loss. n=4 (verify n=5) drops off the PT path entirely: 65.7 t/s |
+| Raising the PT mat-vec threshold from 4 to 8 columns | Already measured upstream on Ada: 155 t/s mat-vec vs 244 t/s MMQ at n=8. The current cut is correct for this card |
+| Turning OASIS off for short context (40K) to skip the compression cost | Chat 40.4 with OASIS vs 38.7 without, and OASIS saves 556 MiB. The earlier "OASIS is slower" reading was measurement noise |
+| Trimming ALU work in the matmul kernel (5 FFMA per IMMA) | Not applicable: 1280 FFMA at 128 lanes is ~10 cycles against ~1024 cycles of IMMA. Under 1% of the time |
 
 ## Reproducing
 
