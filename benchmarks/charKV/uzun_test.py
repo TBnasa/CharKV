@@ -7,6 +7,7 @@ Olcer: prefill suresi, decode hizi, VRAM zirvesi, isi, cevabin dogrulugu.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -44,8 +45,8 @@ def durdur():
 
 
 def basla():
-    e = {"CTX": str(CTX), "SPEC": "1", "NGRAM": "1", "BASINKV": "1",
-         "BONSAI_NO_MENU": "1", "PORT": str(PORT), "RESIDENT": "256", "UB": "64",
+    e = {"CTX": os.environ.get("CTX", str(CTX)), "SPEC": "1", "NGRAM": "1", "BASINKV": "1",
+         "BONSAI_NO_MENU": "1", "PORT": str(PORT), "RESIDENT": os.environ.get("RESIDENT","256"), "UB": os.environ.get("UB","64"),
          "CAP": "4"}
     es = " ".join(f"{k}={v}" for k, v in e.items())
     se = " ".join(f"--setenv={k}={v}" for k, v in e.items()) + " --setenv=HOME=/home/tahir"
